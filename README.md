@@ -529,44 +529,17 @@ This provides detailed information about:
 - **Large buckets (100K-1M objects)**: Use `--num_processes 20-30`, `--max_queue_size 200`
 - **Very large buckets (> 1M objects)**: Consider running in shallow mode first, then deep mode on differences
 
-## Contributing
-
-We welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details.
-
-
-### Pull Request Process
-
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature/amazing-feature`
-3. Make your changes with tests
-4. Run the test suite: `pytest`
-5. Submit a pull request
-
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.[DECIDE]
+This project is provided as-is for integration purposes.
 
 ## Contact & Support
 
 ### Nutanix Team
-- **Primary Maintainer**: [hardik.ruparel@nutanix.com](mailto:hardik.ruparel@nutanix.com)
-- **Engineering Team**: [enter]
+- **Engineering Team**: [objects-store-dev@nutanix.com](mailto:objects-store-dev@nutanix.com)
 
 ### Community Support
 - **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix/BucketDelta/issues)
 - **Discussions**: [Community discussions and Q&A](https://github.com/nutanix/BucketDelta/discussions)
 
 ---
-
-## Acknowledgments
-
-- **Nutanix Engineering Team** for architectural guidance and code reviews
-- **Open Source Community** for valuable feedback and contributions
-- **AWS S3 Team** for comprehensive API documentation
-- **Python Community** for excellent libraries (boto3, multiprocessing)
-
----
-
-**Built by Nutanix**
-
-*Empowering enterprises with reliable, scalable cloud infrastructure tools.*

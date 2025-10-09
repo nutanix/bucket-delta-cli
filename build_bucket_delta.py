@@ -1,8 +1,4 @@
 #!/usr/bin/env python
-# This is a build script to help build the bucket_delta python tool.
-#
-# Copyright (c) 2025 Nutanix Inc. All rights reserved.
-# Author: hardik.ruparel@nutanix.com
 
 import os
 import sys

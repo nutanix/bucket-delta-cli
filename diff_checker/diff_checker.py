@@ -1,3 +1,5 @@
+#!/usr/bin/env python
+
 '''
 Script-based tool for identifying bucket delta. This tool compares two buckets
 and identifies the differences between them. It can be used to identify
@@ -15,9 +17,6 @@ The tool can be run in two modes:
 The tool uses multiprocessing to process objects in parallel, improving
 performance for large datasets. It uses the Boto3 library to interact with the
 S3 API.
-
-Copyright (c) 2025 Nutanix Inc. All rights reserved.
-Author: hardik.ruparel@nutanix.com
 '''
 import argparse, boto3, os, time
 from botocore.config import Config
@@ -495,8 +494,8 @@ def main():
         raise argparse.ArgumentTypeError('Boolean value expected.')
 
     # Parse the args from the command line.
-    parser = argparse.ArgumentParser(description='Script-based baseline '
-                                                 'replication')
+    parser = argparse.ArgumentParser(description='Tool to compute the delta '
+                                                 'between two buckets.')
     # Source bucket details.
     parser.add_argument('--source_bucket_name', required=True,
                         metavar='SOURCE_BUCKET',
