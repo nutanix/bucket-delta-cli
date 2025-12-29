@@ -200,11 +200,18 @@ To use the `bucket_delta` tool, follow these steps:
    sudo pip3 install -r requirements.txt
    ```
 
-3. **Build the binary using:**
-   The binary can be built using any one of the following steps:
+3. **Run the tool:**
+
+   **Option A: Run directly from source:**
    ```bash
-   # Option 1: Using build script
-   python3 build_bucket_delta.py
+   python3 bucket_delta.py --help
+   ```
+
+   **Option B: Build standalone executable:**
+   ```bash
+   # Install PyInstaller
+   pip3 install pyinstaller
+
 
    # Option 2: Using PyInstaller directly
    python3 -m PyInstaller --onefile bucket_delta.py --name bucket_delta --hidden-import=ConfigParser
@@ -214,7 +221,7 @@ To use the `bucket_delta` tool, follow these steps:
 
 ```bash
 # Simple bucket comparison
-./bucket_delta \
+python3 bucket_delta.py \
   --source_bucket_name my-source-bucket \
   --source_endpoint_url https://s3.amazonaws.com \
   --source_access_key AKIA... \
@@ -230,7 +237,7 @@ To use the `bucket_delta` tool, follow these steps:
 
 #### Deep Metadata Comparison
 ```bash
-./bucket_delta \
+python3 bucket_delta.py \
   --source_bucket_name production-data \
   --source_endpoint_url https://s3.us-west-2.amazonaws.com \
   --source_access_key $SRC_ACCESS_KEY \
@@ -365,7 +372,7 @@ export SRC_SECRET_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 export DST_ACCESS_KEY="AKIAIOSFODNN7EXAMPLE"
 export DST_SECRET_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
-./bucket_delta \
+python3 bucket_delta.py \
   --source_access_key $SRC_ACCESS_KEY \
   --source_secret_key $SRC_SECRET_KEY \
   --destination_access_key $DST_ACCESS_KEY \
@@ -389,7 +396,7 @@ for pair in "${BUCKET_PAIRS[@]}"; do
   IFS=':' read -r src dst <<< "$pair"
   echo "Comparing $src -> $dst"
 
-  ./bucket_delta \
+  python3 bucket_delta.py \
     --source_bucket_name "$src" \
     --destination_bucket_name "$dst" \
     --source_endpoint_url https://s3.amazonaws.com \
@@ -425,12 +432,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Build binary
-        run: python3 build_bucket_delta.py
-
       - name: Validate Production Backup
         run: |
-          ./bucket_delta \
+          python3 bucket_delta.py \
             --source_bucket_name production-data \
             --destination_bucket_name backup-data \
             --source_endpoint_url ${{ secrets.PROD_S3_ENDPOINT }} \
