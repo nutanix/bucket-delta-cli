@@ -263,6 +263,13 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                         'compare_object_tags': compare_object_tags
                     }
                     add_to_work_queue(work_item, work_queue)
+                else:
+                    report_item = {
+                        'log_message': '',
+                        'differences': [],
+                        'increment_difference_counter': False
+                    }
+                    add_to_report_queue(report_item, report_queue)
                 # Move to the next objects in both iterators.
                 try:
                     src_object = next(iter_a)
@@ -646,7 +653,8 @@ def main():
 
     # Stop the timer.
     elapsed_time = time.time() - start_time
-    log(f'Completed listing and performed shallow checks in '
+    check_mode_str = 'shallow' if args['shallow_check'] is True else 'deep'
+    log(f'Completed listing and performed {check_mode_str} checks in '
         f'{elapsed_time:.2f} seconds ', 'INFO')
 
     if not args['shallow_check']:
