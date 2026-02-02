@@ -18,7 +18,7 @@ The tool uses multiprocessing to process objects in parallel, improving
 performance for large datasets. It uses the Boto3 library to interact with the
 S3 API.
 '''
-import argparse, boto3, os, time
+import argparse, boto3, json, os, time
 from botocore.config import Config
 from multiprocessing import Queue, Process
 
@@ -104,6 +104,53 @@ def add_to_work_queue(work_item, work_queue):
             log(f'Work queue is full ({current_size}/{work_queue._maxsize} items). Waiting for space to free up...', 'WARN')
     work_queue.put(work_item)
 
+# Checkpoint functions for resumability.
+def get_checkpoint_file_path(source_bucket, dest_bucket):
+    """
+    Generates checkpoint file path based on bucket names.
+    """
+    return f'/tmp/diff_checker_{source_bucket}_{dest_bucket}.checkpoint'
+
+def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed):
+    """
+    Saves the current checkpoint to a file.
+    Only saves non-None keys (last consumed keys from each bucket).
+    """
+    checkpoint_data = {
+        'last_src_key': src_key,
+        'last_dst_key': dst_key,
+        'objects_processed': objects_processed,
+        'timestamp': time.time()
+    }
+    with open(checkpoint_file, 'w') as f:
+        json.dump(checkpoint_data, f)
+    log(f'Checkpoint saved: {objects_processed} objects processed, '
+        f'src_key={src_key}, dst_key={dst_key}', 'DEBUG')
+
+def load_checkpoint(checkpoint_file):
+    """
+    Loads the checkpoint from a file if it exists.
+    Returns None if no checkpoint exists.
+    """
+    if not os.path.exists(checkpoint_file):
+        return None
+    try:
+        with open(checkpoint_file, 'r') as f:
+            checkpoint_data = json.load(f)
+        log(f'Checkpoint loaded: {checkpoint_data}', 'INFO')
+        return checkpoint_data
+    except Exception as e:
+        log(f'Error loading checkpoint: {e}', 'WARN')
+        return None
+
+def delete_checkpoint(checkpoint_file):
+    """
+    Deletes the checkpoint file after successful completion.
+    """
+    if os.path.exists(checkpoint_file):
+        os.remove(checkpoint_file)
+        log(f'Checkpoint file deleted: {checkpoint_file}', 'INFO')
+
 # This function performs a HeadObject and GetObjectTagging API call.
 # NOTE: This function is only called during the deep check mode of operation.
 def fetch_object_details(s3_client, bucket, key, compare_object_tags=True):
@@ -145,13 +192,20 @@ def fetch_object_details(s3_client, bucket, key, compare_object_tags=True):
     return details
 
 # This function lists all objects in a bucket using ListObjectsV2 API.
-def list_all_objects(s3_client, is_source=True):
+def list_all_objects(s3_client, is_source=True, start_after=None):
     """
     Generator to list all objects in a bucket using ListObjectsV2.
+    If start_after is provided, listing starts after that key (for resumability).
     """
     paginator = s3_client.get_paginator('list_objects_v2')
     bucket = SOURCE_BUCKET if is_source else DESTINATION_BUCKET
-    page_iterator = paginator.paginate(Bucket=bucket)
+
+    paginate_params = {'Bucket': bucket}
+    if start_after is not None:
+        paginate_params['StartAfter'] = start_after
+        log(f'Resuming listing from key: {start_after} for bucket: {bucket}', 'INFO')
+
+    page_iterator = paginator.paginate(**paginate_params)
 
     for page in page_iterator:
         for obj in page.get('Contents', []):
@@ -210,7 +264,9 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                     'differences': [f'Key: {src_key}',
                                     f'ETag: {src_object["ETag"]}',
                                     f'Size: {src_object["Size"]} bytes'],
-                    'increment_difference_counter': True
+                    'increment_difference_counter': True,
+                    'consumed_src_key': src_key,
+                    'consumed_dst_key': None
                 }
                 add_to_report_queue(report_item, report_queue)
                 try:
@@ -224,7 +280,9 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                     'differences': [f'Key: {dest_key}',
                                     f'ETag: {dest_object["ETag"]}',
                                     f'Size: {dest_object["Size"]} bytes'],
-                    'increment_difference_counter': False
+                    'increment_difference_counter': False,
+                    'consumed_src_key': None,
+                    'consumed_dst_key': dest_key
                 }
                 add_to_report_queue(report_item, report_queue)
                 try:
@@ -244,7 +302,9 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                     report_item = {
                         'log_message': f'Difference in Key: {src_key}',
                         'differences': differences,
-                        'increment_difference_counter': True
+                        'increment_difference_counter': True,
+                        'consumed_src_key': src_key,
+                        'consumed_dst_key': dest_key
                     }
                     add_to_report_queue(report_item, report_queue)
 
@@ -260,14 +320,18 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                         'dst_object_etag': dest_object['ETag'],
                         'dst_object_size': dest_object['Size'],
                         'output_file': output_file,
-                        'compare_object_tags': compare_object_tags
+                        'compare_object_tags': compare_object_tags,
+                        'consumed_src_key': src_key,
+                        'consumed_dst_key': dest_key
                     }
                     add_to_work_queue(work_item, work_queue)
                 else:
                     report_item = {
                         'log_message': '',
                         'differences': [],
-                        'increment_difference_counter': False
+                        'increment_difference_counter': False,
+                        'consumed_src_key': src_key,
+                        'consumed_dst_key': dest_key
                     }
                     add_to_report_queue(report_item, report_queue)
                 # Move to the next objects in both iterators.
@@ -289,7 +353,9 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                 'differences': [f'Key: {src_object["Key"]}',
                                 f'ETag: {src_object["ETag"]}',
                                 f'Size: {src_object["Size"]} bytes'],
-                'increment_difference_counter': True
+                'increment_difference_counter': True,
+                'consumed_src_key': src_object['Key'],
+                'consumed_dst_key': None
             }
             add_to_report_queue(report_item, report_queue)
             try:
@@ -305,7 +371,9 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                 'differences': [f'Key: {dest_object["Key"]}',
                                 f'ETag: {dest_object["ETag"]}',
                                 f'Size: {dest_object["Size"]} bytes'],
-                'increment_difference_counter': False
+                'increment_difference_counter': False,
+                'consumed_src_key': None,
+                'consumed_dst_key': dest_object['Key']
             }
             add_to_report_queue(report_item, report_queue)
             try:
@@ -373,20 +441,24 @@ def process_object(src_client, dst_client, work_queue, report_queue):
             report_item = {
                 'log_message': f'Difference in Key: {work_item["src_key"]}',
                 'differences': differences,
-                'increment_difference_counter': True
+                'increment_difference_counter': True,
+                'consumed_src_key': work_item['consumed_src_key'],
+                'consumed_dst_key': work_item['consumed_dst_key']
             }
         else:
             report_item = {
                 'log_message': '',
                 'differences': [],
-                'increment_difference_counter': False
+                'increment_difference_counter': False,
+                'consumed_src_key': work_item['consumed_src_key'],
+                'consumed_dst_key': work_item['consumed_dst_key']
             }
         add_to_report_queue(report_item, report_queue)
 
-def report_object(report_queue, periodic_report, output_file):
+def report_object(report_queue, periodic_report, output_file, checkpoint_file):
     """
     Reporting function that processes report items and generates summary
-    statistics.
+    statistics. Also saves periodic checkpoints for resumability.
 
     This function runs as a dedicated process that continuously pulls report
     items from the shared report queue. It tracks:
@@ -395,6 +467,7 @@ def report_object(report_queue, periodic_report, output_file):
     - Number of objects with differences
     - Processing throughput (objects/second)
     - Elapsed time
+    - Last consumed keys for checkpointing
 
     It generates periodic progress reports based on the periodic_report
     parameter and writes difference details to the specified output file. When
@@ -411,13 +484,23 @@ def report_object(report_queue, periodic_report, output_file):
     completed_objects = 0
     elapsed_time = 0
     total_object_differences = 0
+    # Track last consumed keys for checkpointing (never store None once started)
+    last_consumed_src = None
+    last_consumed_dst = None
 
     while True:
         report_item = report_queue.get()
         if report_item is None:
             break
         completed_objects += 1
-        # Report progress every 'periodic_report' objects.
+
+        # Track last consumed keys (only update if non-None)
+        if report_item.get('consumed_src_key') is not None:
+            last_consumed_src = report_item['consumed_src_key']
+        if report_item.get('consumed_dst_key') is not None:
+            last_consumed_dst = report_item['consumed_dst_key']
+
+        # Report progress and save checkpoint every 'periodic_report' objects.
         if (completed_objects % periodic_report) == 0:
             elapsed_time = time.time() - start_time
             net_elapsed_time = elapsed_time - prev_elapsed_time
@@ -425,6 +508,11 @@ def report_object(report_queue, periodic_report, output_file):
                 f'in {net_elapsed_time:.2f} seconds, '
                 f'total elapsed {elapsed_time:.2f} seconds', 'INFO')
             prev_elapsed_time = elapsed_time
+            # Save checkpoint.
+            if checkpoint_file:
+                save_checkpoint(checkpoint_file, last_consumed_src,
+                               last_consumed_dst, completed_objects)
+
         if report_item['increment_difference_counter']:
             total_object_differences += 1
         # Write the report item to the output file.
@@ -485,9 +573,11 @@ def validate_input(args):
     if args.get('max_queue_size') <= 0:
         raise ValueError('max_queue_size must be a positive integer.')
 
-    # Create the output file if it doesn't exist.
-    if not os.path.exists(args['output_file']):
-        os.makedirs(os.path.dirname(args['output_file']), exist_ok=True)
+    # Create the output file directory if it doesn't exist.
+    output_dir = os.path.dirname(args['output_file'])
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir, exist_ok=True)
+        log(f'Created output directory: {output_dir}', 'INFO')
 
 def main():
     def str2bool(v):
@@ -576,6 +666,11 @@ def main():
                         default='INFO',
                         help='Set the log level (DEBUG, WARN, INFO, ERROR)')
 
+    # Resumability argument.
+    parser.add_argument('--resume', action='store_true', default=False,
+                        help='Resume from last checkpoint if available. '
+                             'If no checkpoint exists, starts fresh.')
+
     # Parse arguments.
     args = vars(parser.parse_args())
 
@@ -592,6 +687,28 @@ def main():
     global DESTINATION_BUCKET
     SOURCE_BUCKET = args['source_bucket_name']
     DESTINATION_BUCKET = args['destination_bucket_name']
+
+    # Set up checkpoint file path and handle resume logic.
+    checkpoint_file = get_checkpoint_file_path(SOURCE_BUCKET, DESTINATION_BUCKET)
+    log(f'Checkpoint file path: {checkpoint_file}', 'INFO')
+
+    start_after_src = None
+    start_after_dst = None
+
+    if args['resume']:
+        checkpoint = load_checkpoint(checkpoint_file)
+        if checkpoint:
+            log(f'Resuming from checkpoint: {checkpoint["objects_processed"]} '
+                f'objects already processed', 'INFO')
+            start_after_src = checkpoint.get('last_src_key')
+            start_after_dst = checkpoint.get('last_dst_key')
+        else:
+            log('No checkpoint found, starting fresh', 'INFO')
+    else:
+        # Fresh start - delete any existing checkpoint to avoid confusion
+        if os.path.exists(checkpoint_file):
+            log('Starting fresh, removing existing checkpoint', 'INFO')
+            delete_checkpoint(checkpoint_file)
 
     # Set up the source and destination clients.
     src_client = get_client(args['source_endpoint_url'],
@@ -628,7 +745,7 @@ def main():
 
     report_proccess = Process(target=report_object,
                               args=(report_queue, args['num_objects_report'],
-                                    args['output_file']))
+                                    args['output_file'], checkpoint_file))
     report_proccess.start()
 
     # Start the timer.
@@ -636,11 +753,11 @@ def main():
 
     # List all objects in the source bucket.
     log(f'Listing all objects from source bucket: {SOURCE_BUCKET}', 'INFO')
-    iter_a = list_all_objects(src_client)
+    iter_a = list_all_objects(src_client, start_after=start_after_src)
 
     # List all objects in the destination bucket.
     log(f'Listing all objects from destination bucket: {DESTINATION_BUCKET}', 'INFO')
-    iter_b = list_all_objects(dst_client, False)
+    iter_b = list_all_objects(dst_client, False, start_after=start_after_dst)
 
     # Start computing the differences in parallel.
     log('Computing differences between source and destination buckets', 'INFO')
@@ -673,6 +790,9 @@ def main():
 
     # Wait for the report thread to finish.
     report_proccess.join()
+
+    # Delete checkpoint file on successful completion.
+    delete_checkpoint(checkpoint_file)
 
     log(stats_counters, 'INFO')
     log('Bucket delta check complete', 'INFO')
