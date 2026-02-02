@@ -16,6 +16,7 @@ The **Bucket Delta Diff Checker** is a Python-based utility designed to efficien
 - **High Performance**: Multi-threaded processing with configurable concurrency for optimal throughput
 - **Enterprise Ready**: Built for production workloads with robust error handling and detailed logging
 - **Detailed Reporting**: Comprehensive difference reports with customizable output formats
+- **Resumability**: Checkpoint-based recovery allows resuming interrupted comparisons
 
 ## Architecture Overview
 
@@ -53,6 +54,8 @@ Tags, WORM, Custom Metadata"]
         subgraph "Reporting"
             RQ[Report Queue]
             RP[Report Process]
+            CP["Checkpoint File
+/tmp/diff_checker_*.checkpoint"]
         end
     end
 
@@ -85,11 +88,13 @@ Throughput Metrics"]
     DEEP --> RQ
     RQ --> RP
     RP --> RPT
+    RP --> CP
 
     MERGE --> LOG
     MERGE --> STATS
 
     style SRC fill:#e1f5fe
+    style CP fill:#ffe0b2
     style DST fill:#e1f5fe
     style MERGE fill:#fff3e0
     style SHALLOW fill:#f3e5f5
@@ -103,7 +108,7 @@ Throughput Metrics"]
 - **Deep Analysis**: Goes beyond basic file comparison to examine S3-specific metadata
 - **Scalable**: Handles enterprise-scale buckets with millions of objects efficiently
 - **Configurable**: Extensive tuning options for different hardware and network conditions
-- **Compliance Ready**: Detailed reporting suitable for audit and compliance requirements
+- **Resumable**: Checkpoint-based resumability with automatic progress saving to `/tmp/diff_checker_{src_bucket}_{dst_bucket}.checkpoint`. Optimal for long-running comparisons with millions of objects.
 
 ### Core Functionality
 
@@ -116,7 +121,6 @@ Throughput Metrics"]
 - **Comprehensive Metadata Analysis**: Examines object tags, custom metadata, and WORM settings
 - **Advanced Comparison**: Includes ObjectLock configuration, legal hold status, and retention policies
 - **Optimal for**: Compliance auditing, detailed migration verification
-
 
 ### Performance Features
 
@@ -254,6 +258,24 @@ python3 bucket_delta.py \
   --log_level DEBUG
 ```
 
+#### Resuming After Failure
+```bash
+# If a previous run was interrupted, resume from checkpoint
+python3 bucket_delta.py \
+  --source_bucket_name production-data \
+  --source_endpoint_url https://s3.us-west-2.amazonaws.com \
+  --source_access_key $SRC_ACCESS_KEY \
+  --source_secret_key $SRC_SECRET_KEY \
+  --destination_bucket_name backup-data \
+  --destination_endpoint_url https://backup.company.com \
+  --destination_access_key $DST_ACCESS_KEY \
+  --destination_secret_key $DST_SECRET_KEY \
+  --output_file detailed_differences.txt \
+  --resume
+```
+
+The tool automatically saves checkpoints every `--num_objects_report` objects (default: 1000) to `/tmp/diff_checker_{source_bucket}_{dest_bucket}.checkpoint`. On successful completion, the checkpoint file is automatically deleted.
+
 
 ## Configuration Reference
 
@@ -278,6 +300,11 @@ python3 bucket_delta.py \
 |-----------|------|---------|-------------|
 | `--shallow_check` | boolean | `true` | Enable shallow check mode (basic metadata only) |
 | `--compare_object_tags` | boolean | `true` | Compare object tags during deep checks |
+
+#### Resumability
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `--resume` | flag | `false` | Resume from last checkpoint if available |
 
 #### Performance Tuning
 | Parameter | Type | Default | Description |
@@ -484,6 +511,14 @@ jobs:
 1. Verify bucket permissions: `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectTagging`
 2. Check endpoint URLs are correct
 3. Validate access keys have appropriate permissions
+
+#### Resume Not Working
+**Symptom**: `--resume` flag doesn't continue from checkpoint
+**Solutions**:
+1. Verify checkpoint file exists: `ls /tmp/diff_checker_{source}_{dest}.checkpoint`
+2. Ensure bucket names match exactly
+3. Check checkpoint file contents: `cat /tmp/diff_checker_{source}_{dest}.checkpoint`
+4. For fresh start, run without `--resume`
 
 ### Debug Mode
 
