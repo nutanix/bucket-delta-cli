@@ -18,7 +18,7 @@ The tool uses multiprocessing to process objects in parallel, improving
 performance for large datasets. It uses the Boto3 library to interact with the
 S3 API.
 '''
-import argparse, boto3, json, os, time
+import argparse, boto3, json, os, tempfile, time
 from botocore.config import Config
 from multiprocessing import Queue, Process
 
@@ -35,6 +35,8 @@ LOG_LEVELS = {
     'INFO': 3,
     'ERROR': 4
 }
+
+CHECKPOINT_DIR = '/tmp'
 
 # Global variable to store the user-specified log level.
 current_log_level = LOG_LEVELS['INFO']  # Default to INFO.
@@ -109,7 +111,7 @@ def get_checkpoint_file_path(source_bucket, dest_bucket):
     """
     Generates checkpoint file path based on bucket names.
     """
-    return f'/tmp/diff_checker_{source_bucket}_{dest_bucket}.checkpoint'
+    return f'{CHECKPOINT_DIR}/diff_checker_{source_bucket}_{dest_bucket}.checkpoint'
 
 def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed):
     """
@@ -122,8 +124,11 @@ def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed):
         'objects_processed': objects_processed,
         'timestamp': time.time()
     }
-    with open(checkpoint_file, 'w') as f:
+    # Write to temp file first, then atomic rename.
+    tmp_fd, tmp_path = tempfile.mkstemp(dir='/tmp')
+    with os.fdopen(tmp_fd, 'w') as f:
         json.dump(checkpoint_data, f)
+    os.replace(tmp_path, checkpoint_file)
     log(f'Checkpoint saved: {objects_processed} objects processed, '
         f'src_key={src_key}, dst_key={dst_key}', 'DEBUG')
 
@@ -455,7 +460,8 @@ def process_object(src_client, dst_client, work_queue, report_queue):
             }
         add_to_report_queue(report_item, report_queue)
 
-def report_object(report_queue, periodic_report, output_file, checkpoint_file):
+def report_object(report_queue, periodic_report, output_file, checkpoint_file,
+                  initial_objects_processed=0):
     """
     Reporting function that processes report items and generates summary
     statistics. Also saves periodic checkpoints for resumability.
@@ -481,7 +487,7 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file):
     """
     start_time = time.time()
     prev_elapsed_time = 0
-    completed_objects = 0
+    completed_objects = initial_objects_processed
     elapsed_time = 0
     total_object_differences = 0
     # Track last consumed keys for checkpointing (never store None once started)
@@ -694,6 +700,7 @@ def main():
 
     start_after_src = None
     start_after_dst = None
+    initial_objects_processed = 0
 
     if args['resume']:
         checkpoint = load_checkpoint(checkpoint_file)
@@ -702,6 +709,7 @@ def main():
                 f'objects already processed', 'INFO')
             start_after_src = checkpoint.get('last_src_key')
             start_after_dst = checkpoint.get('last_dst_key')
+            initial_objects_processed = checkpoint.get('objects_processed', 0)
         else:
             log('No checkpoint found, starting fresh', 'INFO')
     else:
@@ -745,7 +753,8 @@ def main():
 
     report_proccess = Process(target=report_object,
                               args=(report_queue, args['num_objects_report'],
-                                    args['output_file'], checkpoint_file))
+                                    args['output_file'], checkpoint_file,
+                                    initial_objects_processed))
     report_proccess.start()
 
     # Start the timer.
