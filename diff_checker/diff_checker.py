@@ -114,7 +114,7 @@ def get_checkpoint_file_path(source_bucket, dest_bucket):
     return f'{CHECKPOINT_DIR}/diff_checker_{source_bucket}_{dest_bucket}.checkpoint'
 
 def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed,
-                    total_object_differences):
+                    total_object_differences, elapsed_time):
     """
     Saves the current checkpoint to a file.
     Only saves non-None keys (last consumed keys from each bucket).
@@ -124,6 +124,7 @@ def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed,
         'last_dst_key': dst_key,
         'objects_processed': objects_processed,
         'total_object_differences': total_object_differences,
+        'elapsed_time': elapsed_time,
         'timestamp': time.time()
     }
     # Write to temp file first, then atomic rename.
@@ -463,7 +464,8 @@ def process_object(src_client, dst_client, work_queue, report_queue):
 
 def report_object(report_queue, periodic_report, output_file, checkpoint_file,
                   initial_objects_processed=0,
-                  initial_object_differences=0):
+                  initial_object_differences=0,
+                  prior_elapsed_time=0):
     """
     Reporting function that processes report items and generates summary
     statistics. Also saves periodic checkpoints for resumability.
@@ -488,7 +490,7 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
         difference found, with details of the specific differences.
     """
     start_time = time.time()
-    prev_elapsed_time = 0
+    prev_segment_time = 0
     completed_objects = initial_objects_processed
     elapsed_time = 0
     total_object_differences = initial_object_differences
@@ -513,17 +515,18 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
 
         # Report progress and save checkpoint every 'periodic_report' objects.
         if (completed_objects % periodic_report) == 0:
-            elapsed_time = time.time() - start_time
-            net_elapsed_time = elapsed_time - prev_elapsed_time
+            segment_elapsed = time.time() - start_time
+            elapsed_time = prior_elapsed_time + segment_elapsed
+            net_elapsed_time = segment_elapsed - prev_segment_time
             log(f'Processed {completed_objects} objects '
                 f'in {net_elapsed_time:.2f} seconds, '
                 f'total elapsed {elapsed_time:.2f} seconds', 'INFO')
-            prev_elapsed_time = elapsed_time
+            prev_segment_time = segment_elapsed
             # Save checkpoint.
             if checkpoint_file:
                 save_checkpoint(checkpoint_file, last_consumed_src,
                                 last_consumed_dst, completed_objects,
-                                total_object_differences)
+                                total_object_differences, elapsed_time)
         # Write the report item to the output file.
         if report_item['log_message'] != '':
             with open(output_file, 'a') as f:
@@ -532,10 +535,10 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
 
     # Output the final report.
     log('------Final report------', 'INFO')
-    total_execution_time = time.time() - start_time
+    total_execution_time = prior_elapsed_time + (time.time() - start_time)
     throughput = 0
-    if elapsed_time > 0:
-        throughput = completed_objects / elapsed_time
+    if total_execution_time > 0:
+        throughput = completed_objects / total_execution_time
     log(f'Total objects processed (identical objects + objects with differences): {completed_objects}', 'INFO')
     log(f'Total objects with differences: {total_object_differences}', 'INFO')
     log(f'Total execution time: {total_execution_time:.2f} seconds', 'INFO')
@@ -705,6 +708,7 @@ def main():
     start_after_dst = None
     initial_objects_processed = 0
     initial_object_differences = 0
+    prior_elapsed_time = 0
 
     if args['resume']:
         checkpoint = load_checkpoint(checkpoint_file)
@@ -715,6 +719,7 @@ def main():
             start_after_dst = checkpoint.get('last_dst_key')
             initial_objects_processed = checkpoint.get('objects_processed', 0)
             initial_object_differences = checkpoint.get('total_object_differences', 0)
+            prior_elapsed_time = checkpoint.get('elapsed_time', 0)
         else:
             log('No checkpoint found, starting fresh', 'INFO')
     else:
@@ -760,7 +765,8 @@ def main():
                               args=(report_queue, args['num_objects_report'],
                                     args['output_file'], checkpoint_file,
                                     initial_objects_processed,
-                                    initial_object_differences))
+                                    initial_object_differences,
+                                    prior_elapsed_time))
     report_proccess.start()
 
     # Start the timer.
@@ -813,4 +819,4 @@ def main():
     log('Bucket delta check complete', 'INFO')
 
 if __name__ == '__main__':
-    main()g
+    main()
