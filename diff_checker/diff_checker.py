@@ -22,6 +22,10 @@ import argparse, boto3, json, os, tempfile, time
 from botocore.config import Config
 from multiprocessing import Queue, Process
 
+# Directory for checkpoint and temp files. Keeping both on the same
+# filesystem guarantees atomic os.rename().
+CHECKPOINT_DIR = '/tmp'
+
 # Stats counters.
 stats_counters = {
     'total_objects_listed_src': 0,
@@ -35,8 +39,6 @@ LOG_LEVELS = {
     'INFO': 3,
     'ERROR': 4
 }
-
-CHECKPOINT_DIR = '/tmp'
 
 # Global variable to store the user-specified log level.
 current_log_level = LOG_LEVELS['INFO']  # Default to INFO.
@@ -110,30 +112,47 @@ def add_to_work_queue(work_item, work_queue):
 def get_checkpoint_file_path(source_bucket, dest_bucket):
     """
     Generates checkpoint file path based on bucket names.
+    Uses CHECKPOINT_DIR to ensure checkpoint and temp files are on the
+    same filesystem for atomic os.rename().
     """
-    return f'{CHECKPOINT_DIR}/diff_checker_{source_bucket}_{dest_bucket}.checkpoint'
+    return os.path.join(CHECKPOINT_DIR,
+                        f'diff_checker_{source_bucket}_{dest_bucket}.checkpoint')
 
-def save_checkpoint(checkpoint_file, src_key, dst_key, objects_processed,
-                    total_object_differences, elapsed_time):
+def save_checkpoint(checkpoint_file, src_key, dst_key, watermark_objects,
+                    total_objects_processed, total_object_differences,
+                    elapsed_time, mode='shallow'):
     """
     Saves the current checkpoint to a file.
     Only saves non-None keys (last consumed keys from each bucket).
+    Stores the check mode so resume can detect mode mismatches.
+
+    watermark_objects: the number of objects confirmed up to the watermark
+                       (safe count for resuming).
+    total_objects_processed: total objects seen by the reporter.
+    total_object_differences: total objects with differences.
+    elapsed_time: total elapsed time since the tool first started listing objects.
     """
     checkpoint_data = {
         'last_src_key': src_key,
         'last_dst_key': dst_key,
-        'objects_processed': objects_processed,
+        'watermark_objects': watermark_objects,
+        'total_objects_processed': total_objects_processed,
         'total_object_differences': total_object_differences,
         'elapsed_time': elapsed_time,
+        'mode': mode,
         'timestamp': time.time()
     }
     # Write to temp file first, then atomic rename.
-    tmp_fd, tmp_path = tempfile.mkstemp(dir='/tmp')
+    # Both files are in CHECKPOINT_DIR so os.rename() is atomic.
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=CHECKPOINT_DIR)
     with os.fdopen(tmp_fd, 'w') as f:
         json.dump(checkpoint_data, f)
-    os.replace(tmp_path, checkpoint_file)
-    log(f'Checkpoint saved: {objects_processed} objects processed, '
-        f'src_key={src_key}, dst_key={dst_key}', 'DEBUG')
+    os.rename(tmp_path, checkpoint_file)
+    log(f'Checkpoint saved: watermark_objects={watermark_objects}, '
+        f'total_objects_processed={total_objects_processed}, '
+        f'total_object_differences={total_object_differences}, '
+        f'elapsed_time={elapsed_time}, '
+        f'src_key={src_key}, dst_key={dst_key}, mode={mode}', 'DEBUG')
 
 def load_checkpoint(checkpoint_file):
     """
@@ -158,6 +177,50 @@ def delete_checkpoint(checkpoint_file):
     if os.path.exists(checkpoint_file):
         os.remove(checkpoint_file)
         log(f'Checkpoint file deleted: {checkpoint_file}', 'INFO')
+
+def merge_completed_index(idx, start_to_end, end_to_start):
+    """
+    Merges a completed dispatch index into the interval tracking
+    dictionaries. Used for watermark-based checkpointing in deep check mode.
+
+    Completed indices are maintained as contiguous ranges (intervals).
+    When a new index completes, this function checks for adjacent intervals
+    and merges them in O(1) time using two dictionaries:
+        - start_to_end: maps interval start → interval end
+        - end_to_start: maps interval end → interval start
+
+    Args:
+        idx (int): The dispatch index that just completed.
+        start_to_end (dict): Maps interval start → interval end.
+        end_to_start (dict): Maps interval end → interval start.
+    """
+    left_exists = (idx - 1) in end_to_start
+    right_exists = (idx + 1) in start_to_end
+
+    if left_exists and right_exists:
+        # Bridge: [left_start, idx-1] + idx + [idx+1, right_end]
+        left_start = end_to_start.pop(idx - 1)
+        right_end = start_to_end.pop(idx + 1)
+        del start_to_end[left_start]
+        del end_to_start[right_end]
+        start_to_end[left_start] = right_end
+        end_to_start[right_end] = left_start
+    elif left_exists:
+        # Extend left: [left_start, idx-1] + idx → [left_start, idx]
+        left_start = end_to_start.pop(idx - 1)
+        del start_to_end[left_start]
+        start_to_end[left_start] = idx
+        end_to_start[idx] = left_start
+    elif right_exists:
+        # Extend right: idx + [idx+1, right_end] → [idx, right_end]
+        right_end = start_to_end.pop(idx + 1)
+        del end_to_start[right_end]
+        start_to_end[idx] = right_end
+        end_to_start[right_end] = idx
+    else:
+        # Isolated: [idx, idx]
+        start_to_end[idx] = idx
+        end_to_start[idx] = idx
 
 # This function performs a HeadObject and GetObjectTagging API call.
 # NOTE: This function is only called during the deep check mode of operation.
@@ -245,9 +308,14 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
             - IF shallow_check is True:
                 - The object is not pushed to the report queue to write to the
                   file.
+    Each dispatched item (to work_queue or report_queue) is assigned a
+    monotonically increasing dispatch_index for watermark-based checkpointing
+    in deep check mode.
     """
     log('Starting bucket comparison', 'INFO')
     log('Initializing iterators for source and destination buckets', 'DEBUG')
+
+    dispatch_counter = 0
 
     try:
         src_object = next(iter_a)
@@ -274,8 +342,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                                     f'Size: {src_object["Size"]} bytes'],
                     'increment_difference_counter': True,
                     'consumed_src_key': src_key,
-                    'consumed_dst_key': None
+                    'consumed_dst_key': None,
+                    'dispatch_index': dispatch_counter
                 }
+                dispatch_counter += 1
                 add_to_report_queue(report_item, report_queue)
                 try:
                     src_object = next(iter_a)
@@ -290,8 +360,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                                     f'Size: {dest_object["Size"]} bytes'],
                     'increment_difference_counter': True,
                     'consumed_src_key': None,
-                    'consumed_dst_key': dest_key
+                    'consumed_dst_key': dest_key,
+                    'dispatch_index': dispatch_counter
                 }
+                dispatch_counter += 1
                 add_to_report_queue(report_item, report_queue)
                 try:
                     dest_object = next(iter_b)
@@ -312,13 +384,15 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                         'differences': differences,
                         'increment_difference_counter': True,
                         'consumed_src_key': src_key,
-                        'consumed_dst_key': dest_key
+                        'consumed_dst_key': dest_key,
+                        'dispatch_index': dispatch_counter
                     }
+                    dispatch_counter += 1
                     add_to_report_queue(report_item, report_queue)
                 elif not shallow_check:
-                    # If the metadata from the list call is the same and if
-                    # need to perform deep checks, then push the object in the
-                    # work queue and fetch object metadata to compare.
+                    # If the metadata from the list call is the same and need
+                    # to perform deep checks, push the object in the work
+                    # queue and fetch object metadata to compare.
                     work_item = {
                         'src_key': src_key,
                         'src_object_etag': src_object['ETag'],
@@ -329,8 +403,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                         'output_file': output_file,
                         'compare_object_tags': compare_object_tags,
                         'consumed_src_key': src_key,
-                        'consumed_dst_key': dest_key
+                        'consumed_dst_key': dest_key,
+                        'dispatch_index': dispatch_counter
                     }
+                    dispatch_counter += 1
                     add_to_work_queue(work_item, work_queue)
                 else:
                     report_item = {
@@ -338,8 +414,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                         'differences': [],
                         'increment_difference_counter': False,
                         'consumed_src_key': src_key,
-                        'consumed_dst_key': dest_key
+                        'consumed_dst_key': dest_key,
+                        'dispatch_index': dispatch_counter
                     }
+                    dispatch_counter += 1
                     add_to_report_queue(report_item, report_queue)
                 # Move to the next objects in both iterators.
                 try:
@@ -362,8 +440,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                                 f'Size: {src_object["Size"]} bytes'],
                 'increment_difference_counter': True,
                 'consumed_src_key': src_object['Key'],
-                'consumed_dst_key': None
+                'consumed_dst_key': None,
+                'dispatch_index': dispatch_counter
             }
+            dispatch_counter += 1
             add_to_report_queue(report_item, report_queue)
             try:
                 src_object = next(iter_a)
@@ -380,8 +460,10 @@ def compare_buckets_merge_diff(iter_a, iter_b, output_file, work_queue,
                                 f'Size: {dest_object["Size"]} bytes'],
                 'increment_difference_counter': True,
                 'consumed_src_key': None,
-                'consumed_dst_key': dest_object['Key']
+                'consumed_dst_key': dest_object['Key'],
+                'dispatch_index': dispatch_counter
             }
+            dispatch_counter += 1
             add_to_report_queue(report_item, report_queue)
             try:
                 dest_object = next(iter_b)
@@ -450,7 +532,8 @@ def process_object(src_client, dst_client, work_queue, report_queue):
                 'differences': differences,
                 'increment_difference_counter': True,
                 'consumed_src_key': work_item['consumed_src_key'],
-                'consumed_dst_key': work_item['consumed_dst_key']
+                'consumed_dst_key': work_item['consumed_dst_key'],
+                'dispatch_index': work_item['dispatch_index']
             }
         else:
             report_item = {
@@ -458,17 +541,17 @@ def process_object(src_client, dst_client, work_queue, report_queue):
                 'differences': [],
                 'increment_difference_counter': False,
                 'consumed_src_key': work_item['consumed_src_key'],
-                'consumed_dst_key': work_item['consumed_dst_key']
+                'consumed_dst_key': work_item['consumed_dst_key'],
+                'dispatch_index': work_item['dispatch_index']
             }
         add_to_report_queue(report_item, report_queue)
 
 def report_object(report_queue, periodic_report, output_file, checkpoint_file,
-                  initial_objects_processed=0,
-                  initial_object_differences=0,
-                  prior_elapsed_time=0):
+                  shallow_check=True, initial_objects_processed=0,
+                  initial_object_differences=0, prior_elapsed_time=0):
     """
     Reporting function that processes report items and generates summary
-    statistics. Also saves periodic checkpoints for resumability.
+    statistics. Saves periodic checkpoints for resumability.
 
     This function runs as a dedicated process that continuously pulls report
     items from the shared report queue. It tracks:
@@ -477,12 +560,13 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
     - Number of objects with differences
     - Processing throughput (objects/second)
     - Elapsed time
-    - Last consumed keys for checkpointing
 
-    It generates periodic progress reports based on the periodic_report
-    parameter and writes difference details to the specified output file. When
-    processing is complete, it outputs a comprehensive final report with
-    execution statistics.
+    Checkpointing strategy:
+    - Shallow check: Items arrive in order (single-process merge-diff). Uses
+      simple counter-based checkpointing with consumed key tracking.
+    - Deep check: Items may arrive out of order from parallel workers. Uses
+      watermark-based interval merging to ensure the checkpoint never advances
+      past incomplete items.
 
     Note:
         This function manages all output file writing operations, ensuring
@@ -492,11 +576,25 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
     start_time = time.time()
     prev_segment_time = 0
     completed_objects = initial_objects_processed
-    elapsed_time = 0
+    watermark_objects_total = initial_objects_processed
     total_object_differences = initial_object_differences
-    # Track last consumed keys for checkpointing (never store None once started)
-    last_consumed_src = None
-    last_consumed_dst = None
+    # The total number of objects with differences that have been confirmed up
+    # to the watermark.
+    watermark_differences_total = initial_object_differences
+
+
+    # Track last valid consumed keys for checkpointing.
+    last_checkpoint_src = None
+    last_checkpoint_dst = None
+
+    # Watermark tracking (deep check only).
+    # Intervals represent contiguous ranges of completed dispatch indices.
+    start_to_end = {}        # interval start → interval end
+    end_to_start = {}        # interval end → interval start
+    watermark = None          # farthest all-complete dispatch index
+    objects_since_ckpt = 0    # confirmed objects since last checkpoint
+    dispatch_map = {}         # dispatch_index → (src_key, dst_key)
+    checkpoint_base = 0       # first dispatch index after last checkpoint
 
     while True:
         report_item = report_queue.get()
@@ -504,34 +602,99 @@ def report_object(report_queue, periodic_report, output_file, checkpoint_file,
             break
         completed_objects += 1
 
-        # Track last consumed keys (only update if non-None)
-        if report_item.get('consumed_src_key') is not None:
-            last_consumed_src = report_item['consumed_src_key']
-        if report_item.get('consumed_dst_key') is not None:
-            last_consumed_dst = report_item['consumed_dst_key']
+        # --- Track consumed keys (shallow check) ---
+        if shallow_check:
+            if report_item.get('consumed_src_key') is not None:
+                last_checkpoint_src = report_item['consumed_src_key']
+            if report_item.get('consumed_dst_key') is not None:
+                last_checkpoint_dst = report_item['consumed_dst_key']
+
+        # --- Watermark tracking (deep check) ---
+        if not shallow_check:
+            idx = report_item['dispatch_index']
+            src_key = report_item.get('consumed_src_key')
+            dst_key = report_item.get('consumed_dst_key')
+            dispatch_map[idx] = (src_key, dst_key, report_item['increment_difference_counter'])
+
+            # Merge completed index into intervals.
+            merge_completed_index(idx, start_to_end, end_to_start)
+
+            # Update watermark: end of interval starting at checkpoint_base.
+            new_watermark = start_to_end.get(checkpoint_base)
+            if new_watermark is not None and new_watermark != watermark:
+                old_watermark = watermark
+                objects_since_ckpt += (
+                    (new_watermark + 1) if old_watermark is None
+                    else (new_watermark - old_watermark)
+                )
+                watermark = new_watermark
+
+            # Checkpoint if enough objects confirmed at watermark.
+            if (checkpoint_file and watermark is not None
+                    and objects_since_ckpt >= periodic_report):
+                # Scan dispatch_map entries up to watermark for last
+                # valid (non-None) keys.
+                watermark_diffs_this_epoch = 0
+                for i in sorted(k for k in dispatch_map if k <= watermark):
+                    source_key, destination_key, had_diff = dispatch_map[i]
+                    if source_key is not None:
+                        last_checkpoint_src = source_key
+                    if destination_key is not None:
+                        last_checkpoint_dst = destination_key
+                    if had_diff:
+                        watermark_diffs_this_epoch += 1
+
+                watermark_objects_total += objects_since_ckpt
+                watermark_differences_total += watermark_diffs_this_epoch
+                current_elapsed = prior_elapsed_time + (time.time() - start_time)
+                save_checkpoint(checkpoint_file, last_checkpoint_src,
+                                last_checkpoint_dst, watermark_objects_total,
+                                completed_objects,
+                                watermark_differences_total,
+                                current_elapsed, mode='deep')
+                objects_since_ckpt = 0
+
+                # Trim: remove dispatch_map entries and intervals
+                # at or before watermark.
+                for i in [k for k in dispatch_map if k <= watermark]:
+                    del dispatch_map[i]
+                to_remove = [(s, e) for s, e in start_to_end.items()
+                             if e <= watermark]
+                for s, e in to_remove:
+                    del start_to_end[s]
+                    del end_to_start[e]
+
+                # Advance checkpoint_base so watermark lookup uses
+                # the correct starting index after trim.
+                checkpoint_base = watermark + 1
 
         if report_item['increment_difference_counter']:
             total_object_differences += 1
 
-        # Report progress and save checkpoint every 'periodic_report' objects.
-        if (completed_objects % periodic_report) == 0:
-            segment_elapsed = time.time() - start_time
-            elapsed_time = prior_elapsed_time + segment_elapsed
-            net_elapsed_time = segment_elapsed - prev_segment_time
-            log(f'Processed {completed_objects} objects '
-                f'in {net_elapsed_time:.2f} seconds, '
-                f'total elapsed {elapsed_time:.2f} seconds', 'INFO')
-            prev_segment_time = segment_elapsed
-            # Save checkpoint.
-            if checkpoint_file:
-                save_checkpoint(checkpoint_file, last_consumed_src,
-                                last_consumed_dst, completed_objects,
-                                total_object_differences, elapsed_time)
         # Write the report item to the output file.
         if report_item['log_message'] != '':
             with open(output_file, 'a') as f:
                 f.write(report_item['log_message'] + ',  Differences: ' +
                         report_item['differences'].__str__() + '\n')
+
+        # --- Progress reporting ---
+        if (completed_objects % periodic_report) == 0:
+            segment_elapsed_time = time.time() - start_time
+            elapsed_time = prior_elapsed_time + segment_elapsed_time
+            net_elapsed_time = segment_elapsed_time - prev_segment_time
+            log(f'Processed {completed_objects} objects '
+                f'in {net_elapsed_time:.2f} seconds, '
+                f'total elapsed {elapsed_time:.2f} seconds', 'INFO')
+            prev_segment_time = segment_elapsed_time
+            # Save checkpoint (shallow mode only; deep uses watermark above).
+            # In shallow mode watermark_objects == total_objects_processed
+            # because items arrive in order.
+            if shallow_check and checkpoint_file:
+                current_elapsed = prior_elapsed_time + (time.time() - start_time)
+                save_checkpoint(checkpoint_file, last_checkpoint_src,
+                                last_checkpoint_dst, completed_objects,
+                                completed_objects, total_object_differences,
+                                current_elapsed, mode='shallow')
 
     # Output the final report.
     log('------Final report------', 'INFO')
@@ -710,16 +873,37 @@ def main():
     initial_object_differences = 0
     prior_elapsed_time = 0
 
+    current_mode = 'shallow' if str2bool(args['shallow_check']) else 'deep'
+
     if args['resume']:
         checkpoint = load_checkpoint(checkpoint_file)
         if checkpoint:
-            log(f'Resuming from checkpoint: {checkpoint["objects_processed"]} '
-                f'objects already processed', 'INFO')
-            start_after_src = checkpoint.get('last_src_key')
-            start_after_dst = checkpoint.get('last_dst_key')
-            initial_objects_processed = checkpoint.get('objects_processed', 0)
-            initial_object_differences = checkpoint.get('total_object_differences', 0)
-            prior_elapsed_time = checkpoint.get('elapsed_time', 0)
+            # Validate required keys in the checkpoint.
+            required_keys = ['last_src_key', 'last_dst_key',
+                             'watermark_objects', 'total_objects_processed',
+                             'mode']
+            missing_keys = [k for k in required_keys if k not in checkpoint]
+            if missing_keys:
+                log(f'Checkpoint is missing required keys: {missing_keys}. '
+                    f'Discarding checkpoint and starting fresh.', 'WARN')
+                delete_checkpoint(checkpoint_file)
+            elif checkpoint['mode'] != current_mode:
+                log(f'Checkpoint mode ({checkpoint["mode"]}) does not match '
+                    f'current mode ({current_mode}). '
+                    f'Discarding checkpoint and starting fresh.', 'INFO')
+                delete_checkpoint(checkpoint_file)
+            else:
+                log(f'Resuming from checkpoint: '
+                    f'watermark_objects={checkpoint["watermark_objects"]}, '
+                    f'total_objects_processed='
+                    f'{checkpoint["total_objects_processed"]}', 'INFO')
+                start_after_src = checkpoint.get('last_src_key')
+                start_after_dst = checkpoint.get('last_dst_key')
+                initial_objects_processed = checkpoint.get(
+                    'watermark_objects', 0)
+                initial_object_differences = checkpoint.get(
+                    'total_object_differences', 0)
+                prior_elapsed_time = checkpoint.get('elapsed_time', 0)
         else:
             log('No checkpoint found, starting fresh', 'INFO')
     else:
@@ -727,6 +911,11 @@ def main():
         if os.path.exists(checkpoint_file):
             log('Starting fresh, removing existing checkpoint', 'INFO')
             delete_checkpoint(checkpoint_file)
+        # Fresh run should not append to stale output from a previous run.
+        if os.path.exists(args['output_file']):
+            log(f'Starting fresh, removing existing output file: '
+                f'{args["output_file"]}', 'INFO')
+            os.remove(args['output_file'])
 
     # Set up the source and destination clients.
     src_client = get_client(args['source_endpoint_url'],
@@ -761,13 +950,14 @@ def main():
         process_list.append(worker_process)
         worker_process.start()
 
-    report_proccess = Process(target=report_object,
-                              args=(report_queue, args['num_objects_report'],
-                                    args['output_file'], checkpoint_file,
-                                    initial_objects_processed,
-                                    initial_object_differences,
-                                    prior_elapsed_time))
-    report_proccess.start()
+    report_process = Process(target=report_object,
+                             args=(report_queue, args['num_objects_report'],
+                                   args['output_file'], checkpoint_file,
+                                   str2bool(args['shallow_check']),
+                                   initial_objects_processed,
+                                   initial_object_differences,
+                                   prior_elapsed_time))
+    report_process.start()
 
     # Start the timer.
     start_time = time.time()
@@ -783,7 +973,7 @@ def main():
     # Start computing the differences in parallel.
     log('Computing differences between source and destination buckets', 'INFO')
     compare_buckets_merge_diff(iter_a, iter_b, args['output_file'],
-                               work_queue if args['shallow_check'] is not True else None,
+                               work_queue if str2bool(args['shallow_check']) is not True else None,
                                report_queue,
                                src_client, dst_client,
                                str2bool(args['compare_object_tags']),
@@ -791,11 +981,11 @@ def main():
 
     # Stop the timer.
     elapsed_time = time.time() - start_time
-    check_mode_str = 'shallow' if args['shallow_check'] is True else 'deep'
+    check_mode_str = 'shallow' if str2bool(args['shallow_check']) is True else 'deep'
     log(f'Completed listing and performed {check_mode_str} checks in '
         f'{elapsed_time:.2f} seconds ', 'INFO')
 
-    if not args['shallow_check']:
+    if not str2bool(args['shallow_check']):
         log('Waiting to fetch object metadata to compute the delta', 'INFO')
 
     # Send the termination signal to the worker processes.
@@ -810,7 +1000,7 @@ def main():
     report_queue.put(None)
 
     # Wait for the report thread to finish.
-    report_proccess.join()
+    report_process.join()
 
     # Delete checkpoint file on successful completion.
     delete_checkpoint(checkpoint_file)
