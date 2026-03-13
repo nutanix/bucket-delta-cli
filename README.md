@@ -557,6 +557,6 @@ The project is released under version 2.0 of the Apache license.
 - **Engineering Team**: [s3-bucket-delta@nutanix.com](mailto:s3-bucket-delta@nutanix.com)
 
 ### Community Support
-- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix-core/bucket-delta-cli)
+- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix-core/bucket-delta-cli/issues)
 
 ---
