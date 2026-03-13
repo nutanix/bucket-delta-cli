@@ -512,10 +512,11 @@ Benchmarks below were run with 500K objects (45 KB each), `--num_connections 10`
 
 | Resource | Specification |
 |----------|---------------|
-| OS | Linux (Enterprise Linux 8), kernel `5.10.214-9.el8.nutanix.x86_64` |
+| OS | Linux (Enterprise Linux 8) |
 | CPU | 8 cores (x86_64) |
 | RAM | 16 GB |
 | Swap | 2 GB |
+| Average latency | 3.971 ms (Host to Object Store endpoint) |
 
 ### Shallow Check
 
@@ -548,7 +549,7 @@ Shallow check runs as a single-process merge-diff — `--num_processes` does not
 
 ## License
 
-This project is provided as-is for integration purposes.
+The project is released under version 2.0 of the Apache license.
 
 ## Contact & Support
 
@@ -556,7 +557,6 @@ This project is provided as-is for integration purposes.
 - **Engineering Team**: [s3-bucket-delta@nutanix.com](mailto:s3-bucket-delta@nutanix.com)
 
 ### Community Support
-- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix/BucketDelta/issues)
-- **Discussions**: [Community discussions and Q&A](https://github.com/nutanix/BucketDelta/discussions)
+- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix-core/bucket-delta-cli)
 
 ---
