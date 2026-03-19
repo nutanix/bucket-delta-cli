@@ -13,7 +13,7 @@ The **Bucket Delta Diff Checker** is a Python-based utility designed to efficien
 ### Key Capabilities
 
 - **Comprehensive Comparison**: Detect missing objects and metadata differences
-- **High Performance**: Multi-threaded processing with configurable concurrency for optimal throughput
+- **High Performance**: Multi-process architecture with configurable concurrency for optimal throughput
 - **Enterprise Ready**: Built for production workloads with robust error handling and detailed logging
 - **Detailed Reporting**: Comprehensive difference reports with customizable output formats
 - **Resumability**: Checkpoint-based recovery allows resuming interrupted comparisons
@@ -114,13 +114,15 @@ Throughput Metrics"]
 
 ####  **Shallow Check Mode** (Default)
 - **Fast Object Enumeration**: Quickly identifies missing objects between buckets
-- **Basic Metadata Comparison**: Compares ETag, size, and last modified timestamps
+- **Basic Metadata Comparison**: Compares ETag and size
 - **Optimal for**: Initial migration validation, quick consistency checks
+- **S3 APIs used**: `ListObjectsV2` (on both source and destination buckets)
 
 #### **Deep Check Mode**
 - **Comprehensive Metadata Analysis**: Examines object tags, custom metadata, and WORM settings
-- **Advanced Comparison**: Includes ObjectLock configuration, legal hold status, and retention policies
+- **Advanced Comparison**: Includes ObjectLock configuration and retention mode
 - **Optimal for**: Compliance auditing, detailed migration verification
+- **S3 APIs used**: `ListObjectsV2` (on both buckets) + `HeadObject` and `GetObjectTagging` (per object, on both buckets)
 
 ### Performance Features
 
@@ -178,7 +180,7 @@ Output Generation"]
 - **Detailed Logging**: Configurable log levels for debugging and monitoring
 
 #### **Security & Compliance**
-- **Secure Credential Handling**: Support for access keys and IAM roles
+- **Secure Credential Handling**: Support for access key and secret key authentication
 - **Audit Trail**: Detailed logs suitable for compliance reporting
 - **Error Handling**: Robust error recovery and reporting mechanisms
 
@@ -254,7 +256,7 @@ python3 bucket_delta.py \
   --shallow_check false \
   --compare_object_tags true \
   --num_processes 20 \
-  --num_connections 50 \
+  --num_connections 10 \
   --log_level DEBUG
 ```
 
@@ -314,45 +316,14 @@ The tool automatically saves checkpoints every `--num_objects_report` objects (d
 | `--max_queue_size` | integer | `100` | Maximum items in work queue (memory management) |
 | `--num_objects_report` | integer | `1000` | Progress reporting interval (objects processed) |
 
+> **Note:** Each worker process creates its own S3 client with `num_connections` connections.
+The total number of concurrent HTTP connections to each endpoint is `num_processes × num_connections`
+(e.g., 10 processes × 10 connections = 100 connections per endpoint).
+
 #### Logging
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
 | `--log_level` | string | `INFO` | `DEBUG`, `WARN`, `INFO`, `ERROR` | Logging verbosity level |
-
-### Performance Tuning Guidelines
-
-#### CPU-Bound Workloads
-```bash
-# For deep checks with many small objects
---num_processes 20
---num_connections 30
---max_queue_size 200
-```
-
-#### Network-Bound Workloads
-```bash
-# For shallow checks with large objects
---num_processes 5
---num_connections 50
---max_queue_size 50
-```
-
-#### Memory-Constrained Environments
-```bash
-# Reduce memory usage
---num_processes 5
---max_queue_size 25
---num_objects_report 500
-```
-
-#### High-Throughput Environments
-```bash
-# Maximum performance
---num_processes 30
---num_connections 100
---max_queue_size 500
---num_objects_report 5000
-```
 
 ## Output Format
 
@@ -502,8 +473,7 @@ jobs:
 **Symptom**: Frequent network errors
 **Solutions**:
 1. Reduce connection count: `--num_connections 10`
-2. Increase retry attempts in boto3 configuration
-3. Check network connectivity to S3 endpoints
+2. Check network connectivity to S3 endpoints
 
 #### Permission Errors
 **Symptom**: Access denied errors
@@ -536,49 +506,57 @@ This provides detailed information about:
 - Queue status and worker activity
 - Performance metrics
 
-
 ## Performance Characteristics
 
-### Throughput Benchmarks
+Benchmarks below were run with 500K objects (45 KB each), `--num_connections 10`, on the following test environment:
 
-| Source Bucket Size | Destination Bucket Size | Mode of Operation | Objects/sec |
-|-------------|-------------|--------------|-----------|
-| 10K objects | 10K objects | Shallow Check | 2500 |
-| 10K objects | 10K objects | Deep Check | 484 |
-| 85K objects | 85K objects | Shallow Check | 2500 |
-| 85K objects | 85K objects | Deep Check | 480 |
-| 1B objects | 1B | Shallow Check | 2500 (24 Days extrapolation) |
+| Resource | Specification |
+|----------|---------------|
+| OS | Linux (Enterprise Linux 8) |
+| CPU | 8 cores (x86_64) |
+| RAM | 16 GB |
+| Swap | 2 GB |
+| Average latency | 3.971 ms (Host to Object Store endpoint) |
 
-### Objects Processed vs Num Processes
+### Shallow Check
 
-| Num Processes | Objects Processed/s | CPU Utilization |
-|---------------|-------------------|-----------------|
-| 10 | 484 | 60% |
-| 15 | 665 | 55% |
-| 20 | 678 | 50% |
-| 25 | 734 | 36.2% |
-| 50 | 701 | 20% |
-| 75 | 663 | 17% |
+Shallow check runs as a single-process merge-diff — `--num_processes` does not affect its performance.
 
+| Execution Time | Throughput | Peak CPU | Peak RAM |
+|----------------|------------|----------|----------|
+| 153.18s | 3,917 obj/s | ~14.1% | ~1.31 GB |
+
+### Deep Check — Scaling with `--num_processes`
+
+| Processes | Execution Time | Throughput | Peak CPU | Peak RAM |
+|-----------|----------------|------------|----------|----------|
+| 10 | 699.14s | 858 obj/s | ~53.4% | ~4.45 GB |
+| 15 | 518.77s | 1,156.58 obj/s | ~76.5% | ~4.56 GB |
+| 20 | 468.93s | 1,280 obj/s | ~91.7% | ~4.68 GB |
+| **25** | **445.98s** | **1,345 obj/s** | ~84.2% | ~4.87 GB |
+| 50 | 478.60s | 1,254 obj/s | ~96.2% | ~5.42 GB |
+| 75 | 498.30s | 1,204 obj/s | ~93.8% | ~6.00 GB |
+
+> Peak throughput is at ~25 processes. Beyond that, throughput decreases while CPU and memory usage continue to rise due to API rate limiting and process overhead.
 
 ### Scaling Recommendations
 
-- **Small buckets (< 10K objects)**: Use default settings
-- **Medium buckets (10K-100K objects)**: Increase `--num_processes` to 15-20
-- **Large buckets (100K-1M objects)**: Use `--num_processes 20-30`, `--max_queue_size 200`
-- **Very large buckets (> 1M objects)**: Consider running in shallow mode first, then deep mode on differences
+- **Shallow check**: Single-process; `--num_processes` has no effect. Performance is bounded by `ListObjectsV2` pagination and endpoint latency.
+- **Deep check**: Start with 20–25 processes for best throughput-to-resource ratio. Going higher increases memory and CPU without improving throughput.
+- **Memory-constrained environments**: Reduce `--num_processes` and `--max_queue_size` (e.g., `--num_processes 5 --max_queue_size 25`).
+- **Connection planning**: Total connections per endpoint = `num_processes × num_connections`. Keep this within endpoint rate limits — high values (e.g., 20 x 50 = 1000) may cause throttling.
+- For very large buckets, run shallow check first, then deep check when detailed metadata validation is required.
 
 ## License
 
-This project is provided as-is for integration purposes.
+The project is released under version 2.0 of the Apache license.
 
 ## Contact & Support
 
 ### Nutanix Team
-- **Engineering Team**: [objects-store-dev@nutanix.com](mailto:objects-store-dev@nutanix.com)
+- **Engineering Team**: [s3-bucket-delta@nutanix.com](mailto:s3-bucket-delta@nutanix.com)
 
 ### Community Support
-- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix/BucketDelta/issues)
-- **Discussions**: [Community discussions and Q&A](https://github.com/nutanix/BucketDelta/discussions)
+- **GitHub Issues**: [Report bugs and request features](https://github.com/nutanix-core/bucket-delta-cli/issues)
 
 ---
